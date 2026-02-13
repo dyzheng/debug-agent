@@ -209,22 +209,59 @@ debug-orchestrator
 
 ---
 
-## 构建和开发
+## 使用方法
 
-```bash
-# 项目目录
-cd /root/debug-agent
+### 启动 debug session
 
-# skill 文件将放在
-# .claude/skills/debug-orchestrator.md
-# .claude/skills/debug-probe.md
-# .claude/skills/debug-audit.md
-# .claude/skills/debug-isolate.md
+在目标项目目录下，以 orchestrator 角色运行：
 
-# 领域配置
-# domains/dft.yaml
+```
+/debug "症状描述"
+```
 
-# 测试：用 ABACUS nspin=2 案例验证
+Orchestrator 会：
+1. 创建 `.debug-session/` 目录
+2. 加载领域配置（`domains/dft.yaml`）
+3. 从模板实例化 DAG，征求用户确认
+4. 进入 probe → audit → bisect 循环
+
+### 恢复已有 session
+
+```
+/debug continue
+```
+
+### 手动覆盖
+
+- `skip to isolation` — 跳过二分，直接进入隔离测试
+- `probe X instead` — 覆盖二分选择，指定探测目标
+- `reset` — 重置 session
+
+---
+
+## 项目结构
+
+```
+debug-agent/
+├── CLAUDE.md                                    # 本文件
+├── design.md                                    # 设计原理（HVTT、DAG 二分、状态注入、不变量审计）
+├── .gitignore                                   # 排除 .debug-session/
+├── .claude/skills/
+│   ├── debug-orchestrator.md                    # 主调度 skill（123 行）
+│   ├── debug-probe.md                           # 探针植入 + 运行 skill（93 行）
+│   ├── debug-audit.md                           # 不变量审计 skill（74 行）
+│   └── debug-isolate.md                         # 状态注入隔离 skill（104 行）
+├── domains/
+│   └── dft.yaml                                 # DFT 领域配置（116 行）
+├── docs/plans/
+│   ├── 2026-02-13-debug-agent-skill-design.md   # 详细设计文档
+│   └── 2026-02-13-debug-agent-implementation.md # 实现计划
+└── .debug-session/                              # 运行时状态（gitignore，不提交）
+    ├── session.json
+    ├── dag.json
+    ├── hypotheses.json
+    └── hvtt/
+        └── run-NNN.json
 ```
 
 ---
