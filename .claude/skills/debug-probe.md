@@ -47,8 +47,10 @@ Probe spec format:
       - For each variable, select `scalar_norm` or `matrix_sample` template
       - Wrap in `conditional_wrapper` if `condition` is specified
       - Variable format `name:N` means matrix_sample with N rows
-   d. Insert the generated code after the anchor line using Edit tool
-   e. Record insertion in manifest: `{file, line, code_inserted, original_content}`
+      - **Cap N at `probe_policy.max_sample_rows`** (default 50)
+   d. **Collect all `includes` from used templates. Deduplicate. Check which are already present in the file. Insert missing includes at the top of the file (after existing includes block).**
+   e. Insert the generated code after the anchor line using Edit tool
+   f. Record insertion in manifest: `{file, line, code_inserted, original_content, added_includes}`
 4. Write manifest to `{session_dir}/hvtt/run-NNN-probes.json`
 
 ### Phase 2: Build & Run
@@ -74,6 +76,18 @@ Probe spec format:
    - Use `git checkout -- {file}` for each modified file listed in manifest
 6. Verify cleanup: `git diff` should show no changes in target project
 
+## Data Output Rules
+
+**Hard rule: probes must never output large data.**
+
+Read `probe_policy` from the domain config. For every variable:
+- Compute scalar features (norm, trace, min/max, hash) rather than dumping raw values
+- Raw element samples are allowed only when total elements ≤ `max_sample_elements` (default 500)
+- Sample rows are capped at `max_sample_rows` (default 50)
+- If a probe spec requests more rows than the cap, silently reduce to the cap
+
+This ensures HVTT files stay small, human-readable JSON. No binary files are ever produced by probes.
+
 ## Error Handling
 
 - **Build failure:** Revert probes immediately, return error with build output
@@ -83,7 +97,7 @@ Probe spec format:
 ## Common Mistakes
 
 - Forgetting to clean up probes after collection — ALWAYS revert, even on error
-- Inserting probes that break compilation (e.g. missing includes) — probe templates should be self-contained
+- Inserting probes that break compilation (e.g. missing includes) — use the `includes` field from probe templates to auto-insert required headers
 - Using `git checkout .` instead of targeted file reverts — too broad, may discard user's uncommitted work
 
 ## Integration
