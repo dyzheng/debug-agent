@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-**阶段：设计中（brainstorming → 方案已选定，待设计细节审批）**
+**阶段：MVP 已实现**
 
 ### 已确定的决策
 
@@ -19,11 +19,18 @@
 | MVP 范围 | 核心框架优先（DAG 二分、HVTT、状态注入），DFT 审计作为后续迭代 |
 | 选定方案 | 方案 B：Skill 族 + 文件系统状态机 |
 
+### 已完成
+
+- [x] 设计细节审批（每个 skill 的职责边界、数据格式、调用协议）
+- [x] 写 design doc 到 `docs/plans/`
+- [x] 创建 implementation plan
+- [x] 实现 4 个 skill 文件
+- [x] 创建 DFT 领域配置
+
 ### 待完成
 
-- [ ] 设计细节审批（每个 skill 的职责边界、数据格式、调用协议）
-- [ ] 写 design doc 到 `docs/plans/`
-- [ ] 创建 implementation plan
+- [ ] 用 ABACUS nspin=2 案例端到端验证
+- [ ] 根据验证结果迭代改进
 
 ---
 
