@@ -86,14 +86,28 @@ invariants:
     severity: critical
     description: "Total energy must be finite and reasonable"
 
+# Probe data output policy
+probe_policy:
+  max_sample_rows: 50
+  max_sample_elements: 500
+  prefer_features: true
+  allowed_features: [norm, trace, min_max, hash, shape]
+  rule: >
+    Probes must never output large data. Always compute scalar features.
+    Raw element samples limited to max_sample_rows.
+    This policy applies to debug-probe only. debug-isolate uses
+    snapshot_templates for binary capture, which bypasses these limits.
+
 # Probe templates (C++ code snippets)
 probe_templates:
   scalar_norm:
     language: cpp
+    includes: ["<iostream>", "<cmath>"]
     code: |
       std::cerr << "PROBE:{name}:" << {expr} << std::endl;
   matrix_sample:
     language: cpp
+    includes: ["<iostream>", "<algorithm>"]
     code: |
       std::cerr << "PROBE:{name}:BEGIN:{rows}" << std::endl;
       for(int _i=0; _i<std::min((int){rows},(int){total}); _i++)
@@ -101,6 +115,7 @@ probe_templates:
       std::cerr << "PROBE:{name}:END" << std::endl;
   conditional_wrapper:
     language: cpp
+    includes: []
     code: |
       if({condition}) {{ {inner} }}
 
@@ -114,3 +129,28 @@ run:
   cmd: "mpirun -np {nproc} {build_dir}/abacus"
   output_marker: "PROBE:"
   stderr_capture: true
+
+# Snapshot templates for debug-isolate binary capture
+snapshot_templates:
+  binary_dump:
+    language: cpp
+    includes: ["<cstdio>", "<cstdlib>", "<iostream>"]
+    code: |
+      {
+        FILE* _f = fopen("{output_path}", "wb");
+        fwrite({ptr}, sizeof({element_type}), {count}, _f);
+        fclose(_f);
+        std::cerr << "SNAPSHOT:{name}:DUMPED:{count}" << std::endl;
+      }
+  binary_load:
+    language: cpp
+    includes: ["<cstdio>", "<cstdlib>", "<cassert>"]
+    code: |
+      {element_type}* {name} = ({element_type}*)malloc({count} * sizeof({element_type}));
+      {
+        FILE* _f = fopen("{input_path}", "rb");
+        assert(_f != nullptr);
+        size_t _n = fread({name}, sizeof({element_type}), {count}, _f);
+        assert(_n == {count});
+        fclose(_f);
+      }
