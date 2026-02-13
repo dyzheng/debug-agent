@@ -6,7 +6,7 @@
 
 ## 项目状态
 
-**阶段：MVP 已实现**
+**阶段：MVP 已实现，待 E2E 验证**
 
 ### 已确定的决策
 
@@ -18,6 +18,7 @@
 | 状态持久化 | 文件系统（`.debug-session/` 目录，JSON/YAML） |
 | MVP 范围 | 核心框架优先（DAG 二分、HVTT、状态注入），DFT 审计作为后续迭代 |
 | 选定方案 | 方案 B：Skill 族 + 文件系统状态机 |
+| 数据策略 | 双轨制：Probe 输出轻量 JSON 特征，Isolate 使用二进制 dump/replay |
 
 ### 已完成
 
@@ -26,6 +27,11 @@
 - [x] 创建 implementation plan
 - [x] 实现 4 个 skill 文件
 - [x] 创建 DFT 领域配置
+- [x] 探针模板增加 includes 字段（防止插桩后编译失败）
+- [x] 新增 `probe_policy`（限制探针数据输出大小）
+- [x] 新增 `snapshot_templates`（二进制 dump/load 模板）
+- [x] debug-probe 增加 includes 自动处理和数据输出规则
+- [x] debug-isolate 重写为 4 阶段二进制捕获/重放工作流
 
 ### 待完成
 
@@ -40,15 +46,15 @@
 
 ```
 debug-orchestrator (主调度)
-├── debug-probe     (探针植入 + 运行)
+├── debug-probe     (探针植入 + 运行 + HVTT 收集)
 ├── debug-audit     (不变量审计)
-└── debug-isolate   (状态注入隔离测试)
+└── debug-isolate   (二进制捕获/重放隔离测试)
 ```
 
 - `debug-orchestrator`：读取 DAG 定义和 HVTT 数据，执行空间二分策略，调度子 skill
-- `debug-probe`：在目标代码中插入 `dump_tracker()` 埋点，运行程序，收集 HVTT 快照
+- `debug-probe`：在目标代码中插入探针埋点（自动处理 includes），运行程序，收集轻量 HVTT 快照（遵循 `probe_policy` 限制）
 - `debug-audit`：基于领域配置文件中的不变量规则，校验 HVTT 数据
-- `debug-isolate`：从参考运行中提取状态快照，生成隔离测试用例
+- `debug-isolate`：4 阶段二进制捕获/重放测试（Plan → Capture → Generate → Verify），从运行中 dump 函数输入的真实内存，生成独立重放测试
 
 ### 领域插件机制
 
@@ -60,17 +66,24 @@ debug-orchestrator (主调度)
 ├── dag.json              # 变量依赖 DAG
 ├── hvtt/                 # HVTT 快照目录
 │   ├── run-001.json
+│   ├── run-001-probes.json  # 探针插入清单（用于 revert）
 │   └── run-002.json
 ├── hypotheses.json       # 假设日志（已验证/已排除）
-└── snapshots/            # 状态注入用的变量快照
-    └── scf-iter-3-rho.bin
+└── snapshots/            # 二进制状态快照（debug-isolate 使用）
+    └── add_onsite_proj/
+        ├── psi_input.bin
+        ├── psi_input.json     # 元数据（dtype, count, features）
+        ├── capture-manifest.json
+        └── test_isolate.cpp
 
 domains/
-└── dft.yaml              # DFT 领域配置
+└── dft.yaml              # DFT 领域配置（156 行）
     # - 变量层级定义（L1/L2/L3）
     # - 不变量规则（Tr(ρ)=N_e, S>0, ...）
-    # - DAG 模板（SCF 循环的标准依赖图）
-    # - 探针插入模板（C++ dump_tracker 代码片段）
+    # - DAG 模板（SCF 循环的标准依赖图 + DFT+U 扩展）
+    # - probe_policy（探针数据输出限制）
+    # - probe_templates（C++ 探针代码片段，含 includes）
+    # - snapshot_templates（二进制 dump/load 模板，供 isolate 使用）
 ```
 
 ### 核心工作流
@@ -248,20 +261,29 @@ debug-agent/
 ├── .gitignore                                   # 排除 .debug-session/
 ├── .claude/skills/
 │   ├── debug-orchestrator.md                    # 主调度 skill（123 行）
-│   ├── debug-probe.md                           # 探针植入 + 运行 skill（93 行）
+│   ├── debug-probe.md                           # 探针植入 + 运行 skill（107 行）
 │   ├── debug-audit.md                           # 不变量审计 skill（74 行）
-│   └── debug-isolate.md                         # 状态注入隔离 skill（104 行）
+│   └── debug-isolate.md                         # 二进制捕获/重放 skill（120 行）
 ├── domains/
-│   └── dft.yaml                                 # DFT 领域配置（116 行）
+│   └── dft.yaml                                 # DFT 领域配置（156 行）
 ├── docs/plans/
-│   ├── 2026-02-13-debug-agent-skill-design.md   # 详细设计文档
-│   └── 2026-02-13-debug-agent-implementation.md # 实现计划
+│   ├── 2026-02-13-debug-agent-skill-design.md   # 详细设计文档（Skill 职责、数据格式、控制流）
+│   ├── 2026-02-13-debug-agent-implementation.md # 初始实现计划（8 个 Task）
+│   ├── 2026-02-13-probe-includes-and-dual-track-design.md  # 探针 includes + 双轨数据策略设计
+│   └── 2026-02-13-probe-includes-dual-track-impl.md        # 双轨策略实现计划（7 个 Task）
 └── .debug-session/                              # 运行时状态（gitignore，不提交）
     ├── session.json
     ├── dag.json
     ├── hypotheses.json
-    └── hvtt/
-        └── run-NNN.json
+    ├── hvtt/
+    │   ├── run-NNN.json
+    │   └── run-NNN-probes.json
+    └── snapshots/
+        └── {function}/
+            ├── *_input.bin / *_output.bin
+            ├── *.json (metadata)
+            ├── capture-manifest.json
+            └── test_isolate.cpp
 ```
 
 ---
@@ -271,9 +293,10 @@ debug-agent/
 1. 每个 skill 文件不超过 200 行
 2. skill 间通过 `.debug-session/` 目录下的 JSON 文件通信
 3. 领域知识只存在于 `domains/*.yaml`，不硬编码在 skill 中
-4. HVTT 数据使用轻量级特征（范数、迹、哈希），不存储完整矩阵
-5. 假设日志必须记录每个假设的验证方法和结论
-6. 遵循 YAGNI — 只实现当前需要的功能
+4. 双轨数据策略：Probe 只输出轻量 JSON 特征（受 `probe_policy` 约束），Isolate 使用二进制 dump/load（通过 `snapshot_templates`）
+5. 探针插桩必须可逆：通过 manifest 跟踪所有修改，收集后用 `git checkout -- {file}` 恢复
+6. 假设日志必须记录每个假设的验证方法和结论
+7. 遵循 YAGNI — 只实现当前需要的功能
 
 ---
 
