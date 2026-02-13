@@ -360,12 +360,17 @@ Orchestrator 应选择探测 `ps` 和 `tab_atomic`（becp→ps→hpsi 链的中�
 手动填写 `hvtt/run-002.json`，加入 ps_norm 和 tab_atomic 数据。
 根据 debug_log 的分析，预期 ps_norm 异常但 tab_atomic 正常 → 前沿缩小到 `cal_ps_dftu` 或 `add_onsite_proj`。
 
-#### Step 6: Isolation
+#### Step 6: Isolation (4-phase)
 
 对 `add_onsite_proj` 执行 debug-isolate：
-- 从正常 k 点（ik=1, npw=148=npwx）dump 输入
-- 注入到异常 k 点（ik=0, npw=141<npwx）的函数中
-- 对比输出 → 发现 GEMM 结果不同 → 锁定 stride 不匹配
+
+Phase 1 (Plan): 确定嫌疑函数输入 — `psi` (complex<double>, npw*nbands), `tab_atomic_` (double, tnp*npw)，从 HVTT run-002 获取特征值用于 sanity check
+
+Phase 2 (Capture): 在函数入口插入 fwrite 探针 dump 输入，在计算后 dump 输出。触发条件 `scf_iter==2 && ik==0`。编译运行，收集 `.bin` 文件到 `snapshots/add_onsite_proj/`。运行后 revert 所有源码修改。
+
+Phase 3 (Generate): 生成 `test_isolate.cpp`，用 fread 加载二进制数据，sanity-check norm 与 HVTT 一致，调用 `add_onsite_proj`，检查输出 psi_norm。
+
+Phase 4 (Verify): 编译运行。预期 FAIL — 输出 psi_norm 发散，确认函数在 npw < npwx 输入下有 bug。
 
 ### 验证成功标准
 
