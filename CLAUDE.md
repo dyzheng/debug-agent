@@ -1,0 +1,232 @@
+# CLAUDE.md — Debug Agent System
+
+通用科学计算 debug agent 框架，作为 Claude Code Skill 族运行。DFT（ABACUS）作为第一个可插拔的领域适配器。
+
+---
+
+## 项目状态
+
+**阶段：设计中（brainstorming → 方案已选定，待设计细节审批）**
+
+### 已确定的决策
+
+| 决策项 | 结论 |
+|--------|------|
+| 使用场景 | 通用框架 + DFT 领域插件 |
+| 集成方式 | Claude Code Skill |
+| Agent 编排 | 主 Skill 自动调度，内部 spawn Task 子 agent |
+| 状态持久化 | 文件系统（`.debug-session/` 目录，JSON/YAML） |
+| MVP 范围 | 核心框架优先（DAG 二分、HVTT、状态注入），DFT 审计作为后续迭代 |
+| 选定方案 | 方案 B：Skill 族 + 文件系统状态机 |
+
+### 待完成
+
+- [ ] 设计细节审批（每个 skill 的职责边界、数据格式、调用协议）
+- [ ] 写 design doc 到 `docs/plans/`
+- [ ] 创建 implementation plan
+
+---
+
+## 架构概览
+
+### Skill 族组成
+
+```
+debug-orchestrator (主调度)
+├── debug-probe     (探针植入 + 运行)
+├── debug-audit     (不变量审计)
+└── debug-isolate   (状态注入隔离测试)
+```
+
+- `debug-orchestrator`：读取 DAG 定义和 HVTT 数据，执行空间二分策略，调度子 skill
+- `debug-probe`：在目标代码中插入 `dump_tracker()` 埋点，运行程序，收集 HVTT 快照
+- `debug-audit`：基于领域配置文件中的不变量规则，校验 HVTT 数据
+- `debug-isolate`：从参考运行中提取状态快照，生成隔离测试用例
+
+### 领域插件机制
+
+领域知识通过配置文件注入，不硬编码在 skill 中：
+
+```
+.debug-session/
+├── session.json          # 当前 debug session 状态
+├── dag.json              # 变量依赖 DAG
+├── hvtt/                 # HVTT 快照目录
+│   ├── run-001.json
+│   └── run-002.json
+├── hypotheses.json       # 假设日志（已验证/已排除）
+└── snapshots/            # 状态注入用的变量快照
+    └── scf-iter-3-rho.bin
+
+domains/
+└── dft.yaml              # DFT 领域配置
+    # - 变量层级定义（L1/L2/L3）
+    # - 不变量规则（Tr(ρ)=N_e, S>0, ...）
+    # - DAG 模板（SCF 循环的标准依赖图）
+    # - 探针插入模板（C++ dump_tracker 代码片段）
+```
+
+### 核心工作流
+
+```
+用户触发 /debug
+    │
+    ▼
+debug-orchestrator
+    ├─ 1. 读取/创建 session
+    ├─ 2. 分析症状，构建初始 DAG
+    ├─ 3. DAG 二分：选择最优探测点
+    ├─ 4. spawn debug-probe → 植入探针、运行、收集 HVTT
+    ├─ 5. spawn debug-audit → 校验不变量
+    ├─ 6. 更新假设日志，缩小嫌疑范围
+    ├─ 7. 若需隔离 → spawn debug-isolate → 状态注入测试
+    └─ 8. 循环 3-7 直到定位 root cause
+```
+
+---
+
+## 方案对比记录
+
+### 方案 A：单体 Skill + 内嵌 DAG 引擎
+
+单个 skill 文件包含完整工作流，DAG 和 HVTT 以 JSON 存储。
+
+- 优点：部署简单
+- 缺点：skill 文件过长（500+ 行），DAG 解析全靠 prompt 不可靠，领域耦合
+
+### 方案 B：Skill 族 + 文件系统状态机 ✅ 已选定
+
+拆分为 4 个协作 skill，文件系统持久化，领域插件解耦。
+
+- 优点：关注点分离，每个 skill < 200 行，领域可插拔，跨对话连续
+- 缺点：skill 间需约定数据格式，初始开发量稍大
+
+选定理由：
+1. skill 族天然对应 design.md 的 4 个 Agent 角色
+2. 文件系统状态机支持长周期 debug session
+3. 领域解耦，未来可扩展 VASP/QE 等
+4. 单个 skill < 200 行，LLM 执行可靠性高
+
+### 方案 C：单主 Skill + 外部 Python 工具链
+
+主 skill 调度，Python 脚本处理 DAG/数值计算。
+
+- 优点：复杂算法用 Python 更可靠
+- 缺点：引入依赖，部署复杂，过度工程化
+
+---
+
+## 设计原理（来自 design.md）
+
+### 1. 物理量分级追踪表 (HVTT)
+
+将连续计算切分为离散状态节点，分三级：
+
+- L1 宏观层：总能量、最大受力、总磁矩、收敛步数
+- L2 模块层：H 的迹、ρ、特征值分布、电荷密度积分
+- L3 微观层：S_ij 元素、动能积分极值、V_xc 网格值
+
+实现：在 C++ 关键节点埋点，输出矩阵范数/迹/哈希（非完整矩阵）为 JSON。
+
+### 2. DAG 空间二分查找
+
+主 Agent 读取物理量依赖 DAG 和 HVTT，以最少测试次数缩小 bug 空间：
+
+1. 首轮 E2E 探测 → 提取 L1/L2 追踪表
+2. 物理依赖回溯 → 沿 DAG 反向追踪异常传播路径
+3. 最优测试组合 → 规划下一轮精准探测
+
+### 3. 状态注入机制
+
+从参考运行 dump 变量快照，在单元测试中 load 快照作为输入，孤立测试嫌疑模块。将 E2E 追踪斩断为单步映射验证。
+
+### 4. 不变量审计
+
+基于物理/数学定律的硬规则校验：
+
+- 对称性：应力矩阵对称性
+- 守恒律：Tr(ρ) = 电子数
+- 半正定性：S 特征值 > 0
+- 规范不变性：Berry 相位模 2π 连续性
+
+---
+
+## 参考文档和案例
+
+### 核心设计文档
+
+| 文档 | 路径 | 内容 |
+|------|------|------|
+| 设计原理 | `/root/debug-agent/design.md` | HVTT、DAG 二分、状态注入、不变量审计的完整设计 |
+| 技术分析 | `/tmp/detailed_analysis.md` | ABACUS add_onsite_proj 移植的详细技术分析，含 API 适配、内存布局、bug 分析 |
+| Debug 日志 | `/root/abacus-dftu-pw-port/debug_log_nspin2.md` | nspin=2 实战 debug 记录，展示了完整的排查过程 |
+
+### 实战案例：ABACUS nspin=2 波函数爆炸
+
+这是本框架要解决的典型问题，记录在 `debug_log_nspin2.md`：
+
+**症状**：nspin=2 (Fe2) 第2次 SCF 迭代崩溃，占据矩阵爆炸到 ~10^50
+
+**关键发现**：爆炸仅发生在 npw < npwx 的 k 点（npw=141 爆炸，npw=148=npwx 正常）
+
+**排查过程**（体现了 DAG 二分思想）：
+1. 检查了 12 个文件、9+ 个函数的完整调用链
+2. 排除了 11 个假设（becp 布局、内核索引、VU 计算等）
+3. 最终锁定嫌疑：`tab_atomic_` 的 stride 与 GEMM lda 不匹配
+
+**发现的 bug**（来自 detailed_analysis.md）：
+1. `cal_ps_delta_spin` 对 npol=1 的内存分配错误（nat*4 应为 nat*1）
+2. 遗留 debug print 违反 CLAUDE.md Gate 4
+
+**此案例对框架设计的启示**：
+- HVTT 可以在每个 SCF 迭代自动捕获 |psi|、|becp|、|ps| 范数 → 立即发现爆炸
+- DAG 二分可以自动沿 hPsi → act → update_becp/cal_ps_dftu/add_onsite_proj 链回溯
+- 不变量审计可以检测 |psi| 归一化破坏
+- 状态注入可以从正常 k 点 dump 输入，注入到异常 k 点的函数中对比
+
+### ABACUS 项目参考
+
+| 资源 | 路径 | 用途 |
+|------|------|------|
+| ABACUS 项目规范 | `/root/abacus-dftu-pw-port/CLAUDE.md` | 4-Gate 验收规则、API 映射、构建命令 |
+| 参考实现 (zdy-tmp) | `/root/abacus-zdy-tmp/` | DFT+U PW 的参考代码 |
+| 上游 develop | `/root/abacus-develop/` | ABACUS 主分支 |
+| 目标代码 | `/root/abacus-dftu-pw-port/source/source_pw/module_pwdft/op_pw_proj.cpp` | 当前 debug 目标文件 |
+
+### Claude Code Skill 开发参考
+
+- Skill 文件格式：YAML frontmatter + Markdown body，放在 `.claude/skills/` 或通过插件注册
+- Task 子 agent：通过 `Task` 工具 spawn，指定 `subagent_type` 和 `prompt`
+- 文件系统状态：skill 可通过 Read/Write/Edit 工具操作 `.debug-session/` 目录
+- 现有 skill 示例：`superpowers:systematic-debugging`、`superpowers:brainstorming` 等
+
+---
+
+## 构建和开发
+
+```bash
+# 项目目录
+cd /root/debug-agent
+
+# skill 文件将放在
+# .claude/skills/debug-orchestrator.md
+# .claude/skills/debug-probe.md
+# .claude/skills/debug-audit.md
+# .claude/skills/debug-isolate.md
+
+# 领域配置
+# domains/dft.yaml
+
+# 测试：用 ABACUS nspin=2 案例验证
+```
+
+---
+
+## 约束和规范
+
+1. 每个 skill 文件不超过 200 行
+2. skill 间通过 `.debug-session/` 目录下的 JSON 文件通信
+3. 领域知识只存在于 `domains/*.yaml`，不硬编码在 skill 中
+4. HVTT 数据使用轻量级特征（范数、迹、哈希），不存储完整矩阵
+5. 假设日志必须记录每个假设的验证方法和结论
+6. 遵循 YAGNI — 只实现当前需要的功能
