@@ -1,0 +1,116 @@
+domain: dft
+description: "Density Functional Theory (ABACUS)"
+language: cpp
+
+# Variable hierarchy (HVTT levels)
+variables:
+  L1:
+    - name: E_total
+      description: "Total energy (Ry)"
+      extract: "etot"
+    - name: F_max
+      description: "Maximum force on any atom"
+      extract: "max_force"
+    - name: scf_converged
+      description: "SCF convergence flag"
+      extract: "converged"
+  L2:
+    - name: psi_norm
+      description: "|psi| per band per k-point"
+      extract: "norm(psi, axis=pw)"
+      per: [ik, iband]
+    - name: becp
+      description: "beta-psi projection coefficients"
+      extract: "norm(becp)"
+      per: [ik]
+    - name: ps_norm
+      description: "projection * VU coefficients"
+      extract: "norm(ps)"
+      per: [ik]
+    - name: H_trace
+      description: "Tr(H)"
+      extract: "trace(H)"
+    - name: rho_trace
+      description: "Tr(rho), should equal N_electrons"
+      extract: "trace(rho)"
+  L3:
+    - name: tab_atomic_sample
+      description: "Atomic orbital projection table (partial)"
+      extract: "sample(tab_atomic_, rows=20)"
+      per: [ik]
+    - name: S_eigenvalues
+      description: "Overlap matrix eigenvalue extremes"
+      extract: "eigenvalue_range(S)"
+    - name: Vxc_sample
+      description: "Exchange-correlation potential grid sample"
+      extract: "sample(Vxc, points=20)"
+
+# DAG template for standard SCF loop
+dag_template:
+  nodes:
+    - { id: rho_init, level: L2, stage: init }
+    - { id: V_eff, level: L2, stage: scf_iter, depends: [rho] }
+    - { id: H_build, level: L2, stage: scf_iter, depends: [V_eff, S] }
+    - { id: diag, level: L2, stage: scf_iter, depends: [H_build] }
+    - { id: psi, level: L2, stage: scf_iter, depends: [diag] }
+    - { id: becp, level: L2, stage: scf_iter, depends: [psi, tab_atomic] }
+    - { id: ps, level: L2, stage: scf_iter, depends: [becp, V_U] }
+    - { id: hpsi, level: L2, stage: scf_iter, depends: [psi, ps, tab_atomic] }
+    - { id: rho, level: L2, stage: scf_iter, depends: [psi] }
+    - { id: E_total, level: L1, stage: scf_iter, depends: [rho, V_eff, H_build] }
+  extensions:
+    dftu:
+      - { id: V_U, level: L2, stage: scf_iter, depends: [rho], description: "DFT+U effective potential" }
+      - { id: tab_atomic, level: L3, stage: init, description: "Atomic orbital projection table" }
+
+# Invariant rules
+invariants:
+  psi_normalization:
+    check: "abs(psi_norm - 1.0) < 1e-3"
+    severity: critical
+    description: "Wavefunction must be normalized to 1"
+  Tr_rho_equals_Ne:
+    check: "abs(rho_trace - N_electrons) < 1e-6"
+    severity: critical
+    description: "Tr(rho) must equal total electron count"
+  S_positive_definite:
+    check: "S_min_eigenvalue > 0"
+    severity: warning
+    description: "Overlap matrix must be positive definite"
+  stress_symmetry:
+    check: "abs(stress[i][j] - stress[j][i]) < 1e-10"
+    severity: warning
+    description: "Stress tensor must be symmetric"
+  energy_finite:
+    check: "abs(E_total) < 1e10"
+    severity: critical
+    description: "Total energy must be finite and reasonable"
+
+# Probe templates (C++ code snippets)
+probe_templates:
+  scalar_norm:
+    language: cpp
+    code: |
+      std::cerr << "PROBE:{name}:" << {expr} << std::endl;
+  matrix_sample:
+    language: cpp
+    code: |
+      std::cerr << "PROBE:{name}:BEGIN:{rows}" << std::endl;
+      for(int _i=0; _i<std::min((int){rows},(int){total}); _i++)
+        std::cerr << {expr}[_i].real() << "," << {expr}[_i].imag() << std::endl;
+      std::cerr << "PROBE:{name}:END" << std::endl;
+  conditional_wrapper:
+    language: cpp
+    code: |
+      if({condition}) {{ {inner} }}
+
+# Build configuration
+build:
+  cmd: "cmake --build {build_dir} -j{nproc}"
+  build_dir: "build"
+
+# Run configuration
+run:
+  cmd: "mpirun -np {nproc} {build_dir}/abacus"
+  output_marker: "PROBE:"
+  stderr_capture: true
