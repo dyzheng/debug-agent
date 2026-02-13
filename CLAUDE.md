@@ -29,7 +29,7 @@
 
 ### 待完成
 
-- [ ] 用 ABACUS nspin=2 案例端到端验证
+- [ ] 用 ABACUS nspin=2 案例端到端验证（见下方"E2E 验证"章节）
 - [ ] 根据验证结果迭代改进
 
 ---
@@ -274,3 +274,102 @@ debug-agent/
 4. HVTT 数据使用轻量级特征（范数、迹、哈希），不存储完整矩阵
 5. 假设日志必须记录每个假设的验证方法和结论
 6. 遵循 YAGNI — 只实现当前需要的功能
+
+---
+
+## E2E 验证：ABACUS nspin=2 案例
+
+### 验证目标
+
+用已知的 nspin=2 波函数爆炸 bug 作为测试用例，验证框架能否通过 DAG 二分 + HVTT + 不变量审计定位到 root cause。
+
+### 已知答案（用于对照）
+
+| 项目 | 值 |
+|------|-----|
+| 症状 | nspin=2 (Fe2) 第2次 SCF 迭代崩溃，占据矩阵爆炸到 ~10^50 |
+| 关键线索 | 爆炸仅发生在 npw < npwx 的 k 点（npw=141 爆炸，npw=148=npwx 正常） |
+| Root cause 1 | `tab_atomic_` 的 stride 与 GEMM lda 不匹配 |
+| Root cause 2 | `cal_ps_delta_spin` 对 npol=1 的内存分配错误（nat*4 应为 nat*1） |
+| 目标文件 | `/root/abacus-dftu-pw-port/source/source_pw/module_pwdft/op_pw_proj.cpp` |
+
+### 验证步骤
+
+#### Step 1: 创建 session
+
+在 `/root/abacus-dftu-pw-port/` 下创建 `.debug-session/`，填入：
+- `session.json`：symptom、target（build_cmd、run_cmd、work_dir）
+- `dag.json`：从 `domains/dft.yaml` 的 `dag_template` + `dftu` 扩展实例化
+- `hypotheses.json`：空
+
+#### Step 2: 模拟 Broad Sweep（Phase 2）
+
+由于无法实际编译运行 ABACUS，使用 debug_log_nspin2.md 中的已知数据手动填写 `hvtt/run-001.json`：
+
+```json
+{
+  "run_id": "run-001",
+  "probes": [
+    { "location": "act:after_add_onsite_proj", "scf_iter": 2, "ik": 0,
+      "variables": {
+        "psi_norm": { "value": 4.71e8, "type": "scalar" },
+        "becp_norm": { "value": 2.1, "type": "scalar" }
+      }
+    },
+    { "location": "act:after_add_onsite_proj", "scf_iter": 2, "ik": 1,
+      "variables": {
+        "psi_norm": { "value": 1.0, "type": "scalar" },
+        "becp_norm": { "value": 1.8, "type": "scalar" }
+      }
+    },
+    { "location": "act:after_add_onsite_proj", "scf_iter": 2, "ik": 2,
+      "variables": {
+        "psi_norm": { "value": 6.52e12, "type": "scalar" },
+        "becp_norm": { "value": 2.5, "type": "scalar" }
+      }
+    },
+    { "location": "act:after_add_onsite_proj", "scf_iter": 2, "ik": 3,
+      "variables": {
+        "psi_norm": { "value": 1.0, "type": "scalar" },
+        "becp_norm": { "value": 1.9, "type": "scalar" }
+      }
+    }
+  ]
+}
+```
+
+#### Step 3: 运行 Audit
+
+对 run-001 执行 debug-audit，预期结果：
+- `psi_normalization`: **CRITICAL violation** — ik=0 和 ik=2 的 psi_norm >> 1.0
+- `energy_finite`: **CRITICAL violation**（如果有 E_total 数据）
+- `becp` 值正常 → 不触发违规
+
+#### Step 4: DAG 二分（Phase 3）
+
+根据 audit 结果标记 DAG 节点：
+- `becp`: **ok**（所有 k 点值 1.8-2.5，合理）
+- `psi`: **bad**（ik=0,2 爆炸）
+- `ps`: **unknown**（未探测）
+- `tab_atomic`: **unknown**（未探测）
+
+Orchestrator 应选择探测 `ps` 和 `tab_atomic`（becp→ps→hpsi 链的中间节点）。
+
+#### Step 5: 模拟 Round 2
+
+手动填写 `hvtt/run-002.json`，加入 ps_norm 和 tab_atomic 数据。
+根据 debug_log 的分析，预期 ps_norm 异常但 tab_atomic 正常 → 前沿缩小到 `cal_ps_dftu` 或 `add_onsite_proj`。
+
+#### Step 6: Isolation
+
+对 `add_onsite_proj` 执行 debug-isolate：
+- 从正常 k 点（ik=1, npw=148=npwx）dump 输入
+- 注入到异常 k 点（ik=0, npw=141<npwx）的函数中
+- 对比输出 → 发现 GEMM 结果不同 → 锁定 stride 不匹配
+
+### 验证成功标准
+
+1. Audit 正确识别 psi_normalization violation
+2. DAG 二分在 ≤3 轮内将嫌疑缩小到 `add_onsite_proj` / `cal_ps_dftu`
+3. 假设日志正确记录每轮的 confirmed/rejected 假设
+4. 最终 root cause 指向 stride/lda 不匹配或 npol=1 内存分配错误
